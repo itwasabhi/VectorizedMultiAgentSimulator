@@ -1127,6 +1127,8 @@ class World(TorchVectorizedObject):
         self._drag = drag
         # gravity
         self._gravity = torch.tensor(gravity, device=self.device, dtype=torch.float32)
+        # Cache of constant scalar tensors (see _scalar)
+        self._scalar_cache = {}
         # friction coefficients
         self._linear_friction = linear_friction
         self._angular_friction = angular_friction
@@ -2248,7 +2250,10 @@ class World(TorchVectorizedObject):
             rotate = rotate_prior.unsqueeze(0).expand(self.batch_dim, -1).unsqueeze(-1)
             joint_rot = torch.stack(joint_rot, dim=-2)
 
-            (force_a_attractive, force_b_attractive,) = self._get_constraint_forces(
+            (
+                force_a_attractive,
+                force_b_attractive,
+            ) = self._get_constraint_forces(
                 pos_joint_a,
                 pos_joint_b,
                 dist_min=dist,
@@ -2291,6 +2296,25 @@ class World(TorchVectorizedObject):
                     torque_b[:, i],
                 )
 
+    def _scalar(self, value, dtype=None) -> Tensor:
+        # Shape constants (radius, length, ...) are python scalars. Rebuilding them
+        # as device tensors every substep is a blocking host-to-device copy, so the
+        # 0-d tensors are cached. The key is the value itself (plus type, device and
+        # dtype), so shape attributes modified after world creation (e.g. randomized
+        # sizes in reset) automatically map to a fresh entry.
+        dtype = dtype or (
+            torch.get_default_dtype() if isinstance(value, float) else None
+        )
+        key = (type(value), value, self.device, dtype)
+        t = self._scalar_cache.get(key)
+        if t is None:
+            if len(self._scalar_cache) >= 4096:
+                self._scalar_cache.clear()
+            t = self._scalar_cache[key] = torch.tensor(
+                value, device=self.device, dtype=dtype
+            )
+        return t
+
     def _sphere_sphere_vectorized_collision(self, s_s):
         if len(s_s):
             pos_s_a = []
@@ -2300,8 +2324,8 @@ class World(TorchVectorizedObject):
             for s_a, s_b in s_s:
                 pos_s_a.append(s_a.state.pos)
                 pos_s_b.append(s_b.state.pos)
-                radius_s_a.append(torch.tensor(s_a.shape.radius, device=self.device))
-                radius_s_b.append(torch.tensor(s_b.shape.radius, device=self.device))
+                radius_s_a.append(self._scalar(s_a.shape.radius))
+                radius_s_b.append(self._scalar(s_b.shape.radius))
 
             pos_s_a = torch.stack(pos_s_a, dim=-2)
             pos_s_b = torch.stack(pos_s_b, dim=-2)
@@ -2349,8 +2373,8 @@ class World(TorchVectorizedObject):
                 pos_l.append(line.state.pos)
                 pos_s.append(sphere.state.pos)
                 rot_l.append(line.state.rot)
-                radius_s.append(torch.tensor(sphere.shape.radius, device=self.device))
-                length_l.append(torch.tensor(line.shape.length, device=self.device))
+                radius_s.append(self._scalar(sphere.shape.radius))
+                length_l.append(self._scalar(line.shape.length))
             pos_l = torch.stack(pos_l, dim=-2)
             pos_s = torch.stack(pos_s, dim=-2)
             rot_l = torch.stack(rot_l, dim=-2)
@@ -2404,8 +2428,8 @@ class World(TorchVectorizedObject):
                 pos_l_b.append(l_b.state.pos)
                 rot_l_a.append(l_a.state.rot)
                 rot_l_b.append(l_b.state.rot)
-                length_l_a.append(torch.tensor(l_a.shape.length, device=self.device))
-                length_l_b.append(torch.tensor(l_b.shape.length, device=self.device))
+                length_l_a.append(self._scalar(l_a.shape.length))
+                length_l_b.append(self._scalar(l_b.shape.length))
             pos_l_a = torch.stack(pos_l_a, dim=-2)
             pos_l_b = torch.stack(pos_l_b, dim=-2)
             rot_l_a = torch.stack(rot_l_a, dim=-2)
@@ -2469,14 +2493,10 @@ class World(TorchVectorizedObject):
                 pos_box.append(box.state.pos)
                 pos_sphere.append(sphere.state.pos)
                 rot_box.append(box.state.rot)
-                length_box.append(torch.tensor(box.shape.length, device=self.device))
-                width_box.append(torch.tensor(box.shape.width, device=self.device))
-                not_hollow_box.append(
-                    torch.tensor(not box.shape.hollow, device=self.device)
-                )
-                radius_sphere.append(
-                    torch.tensor(sphere.shape.radius, device=self.device)
-                )
+                length_box.append(self._scalar(box.shape.length))
+                width_box.append(self._scalar(box.shape.width))
+                not_hollow_box.append(self._scalar(not box.shape.hollow))
+                radius_sphere.append(self._scalar(sphere.shape.radius))
             pos_box = torch.stack(pos_box, dim=-2)
             pos_sphere = torch.stack(pos_sphere, dim=-2)
             rot_box = torch.stack(rot_box, dim=-2)
@@ -2566,12 +2586,10 @@ class World(TorchVectorizedObject):
                 pos_line.append(line.state.pos)
                 rot_box.append(box.state.rot)
                 rot_line.append(line.state.rot)
-                length_box.append(torch.tensor(box.shape.length, device=self.device))
-                width_box.append(torch.tensor(box.shape.width, device=self.device))
-                not_hollow_box.append(
-                    torch.tensor(not box.shape.hollow, device=self.device)
-                )
-                length_line.append(torch.tensor(line.shape.length, device=self.device))
+                length_box.append(self._scalar(box.shape.length))
+                width_box.append(self._scalar(box.shape.width))
+                not_hollow_box.append(self._scalar(not box.shape.hollow))
+                length_line.append(self._scalar(line.shape.length))
             pos_box = torch.stack(pos_box, dim=-2)
             pos_line = torch.stack(pos_line, dim=-2)
             rot_box = torch.stack(rot_box, dim=-2)
@@ -2667,18 +2685,14 @@ class World(TorchVectorizedObject):
             for box, box2 in b_b:
                 pos_box.append(box.state.pos)
                 rot_box.append(box.state.rot)
-                length_box.append(torch.tensor(box.shape.length, device=self.device))
-                width_box.append(torch.tensor(box.shape.width, device=self.device))
-                not_hollow_box.append(
-                    torch.tensor(not box.shape.hollow, device=self.device)
-                )
+                length_box.append(self._scalar(box.shape.length))
+                width_box.append(self._scalar(box.shape.width))
+                not_hollow_box.append(self._scalar(not box.shape.hollow))
                 pos_box2.append(box2.state.pos)
                 rot_box2.append(box2.state.rot)
-                length_box2.append(torch.tensor(box2.shape.length, device=self.device))
-                width_box2.append(torch.tensor(box2.shape.width, device=self.device))
-                not_hollow_box2.append(
-                    torch.tensor(not box2.shape.hollow, device=self.device)
-                )
+                length_box2.append(self._scalar(box2.shape.length))
+                width_box2.append(self._scalar(box2.shape.width))
+                not_hollow_box2.append(self._scalar(not box2.shape.hollow))
 
             pos_box = torch.stack(pos_box, dim=-2)
             rot_box = torch.stack(rot_box, dim=-2)
@@ -2819,7 +2833,7 @@ class World(TorchVectorizedObject):
         k = self._contact_margin
         penetration = (
             torch.logaddexp(
-                torch.tensor(0.0, dtype=torch.float32, device=self.device),
+                self._scalar(0.0, torch.float32),
                 (dist_min - dist) * sign / k,
             )
             * k
