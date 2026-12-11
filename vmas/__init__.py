@@ -44,6 +44,7 @@ scenarios = sorted(
         "sampling",
         "wind_flocking",
         "road_traffic",
+        "rendezvous",
     ]
 )
 """List of the vmas scenarios (excluding MPE and debug)"""
